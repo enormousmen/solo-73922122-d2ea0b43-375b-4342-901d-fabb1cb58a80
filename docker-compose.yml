@@ -4,6 +4,10 @@ services:
     image: slowlog-triage:local
     ports:
       - "${APP_PORT:-8000}:8000"
+    # The archive is mounted read-only.  Point SHARD_ARCHIVE_DIR at a host
+    # directory you can edit to repair it; the container never writes there.
+    volumes:
+      - "${SHARD_ARCHIVE_DIR:-./data/shards}:/app/data/shards:ro"
     # Single process on purpose: a query fans out per shard with asyncio
     # tasks, and one process keeps the in-memory shard snapshot consistent.
     read_only: true
@@ -13,6 +17,8 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
+      # /healthz is 503 until the archive validates, so an unhealthy container
+      # is expected while the diagnostics page waits for a recheck.
       test:
         - CMD
         - python

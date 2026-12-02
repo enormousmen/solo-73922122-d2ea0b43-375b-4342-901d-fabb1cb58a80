@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>档案诊断 · 慢请求排查</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="page-head">
+  <h1>档案诊断</h1>
+  <p class="sub">封存日志挂载校验。修复只读挂载中的文件后，点“复检”重新读取当前挂载。</p>
+</header>
+
+<main>
+  <section class="panel">
+    <div class="status-row">
+      {% if status.status == 'running' %}
+        <span class="badge warn">复检进行中</span>
+        <span class="meta">正在重新读取 {{ shards|length }} 个分片文件；查询与 /healthz 在此期间返回 503。</span>
+      {% elif status.ready %}
+        <span class="badge ok">已就绪</span>
+        <span class="meta">档案校验通过，慢请求查询已恢复。</span>
+      {% elif status.status == 'unknown' %}
+        <span class="badge err">无法校验</span>
+        <span class="meta">{{ config_error or '分片配置未加载。' }}</span>
+      {% else %}
+        <span class="badge err">未就绪</span>
+        <span class="meta">档案校验未通过，查询与 /healthz 均返回 503。</span>
+      {% endif %}
+      <span class="meta">第 {{ status.generation }} 次通过</span>
+    </div>
+
+    {% if config_error %}
+      <div class="banner error" role="alert">配置错误：{{ config_error }}</div>
+    {% endif %}
+
+    <div class="actions">
+      {% if status.ready %}
+        <form method="post" action="/recheck" class="inline">
+          <input type="hidden" name="seen_check_id" value="{{ check.check_id if check else '' }}">
+          <input type="hidden" name="force" value="1">
+          <button type="submit">复检</button>
+        </form>
+        <a class="button secondary" href="/">进入查询页</a>
+        <span class="hint">已就绪；再次复检会重新读取当前挂载（旧页面再提交则直接显示已就绪）。</span>
+      {% elif status.status == 'running' %}
+        <form method="post" action="/recheck" class="inline">
+          <input type="hidden" name="seen_check_id" value="{{ check.check_id if check else '' }}">
+          <button type="submit" disabled>复检进行中…</button>
+        </form>
+        <span class="hint">其他人提交的复检会被并入本次执行，页面会展示同一次结果。</span>
+        <script>
+          window.setTimeout(function () { window.location.reload(); }, 1500);
+        </script>
+      {% else %}
+        <form method="post" action="/recheck" class="inline">
+          <input type="hidden" name="seen_check_id" value="{{ check.check_id if check else '' }}">
+          <button type="submit">复检</button>
+        </form>
+        <span class="hint">修好挂载文件后再复检；每次复检都以当次挂载的文件为准。</span>
+      {% endif %}
+    </div>
+  </section>
+
+  {% if status.last_error and not status.ready %}
+  <div class="banner error" role="alert">
+    最近失败原因：{{ status.last_error }}
+    {% if check %}<span class="meta">（检查号 <code>{{ check.check_id }}</code>）</span>{% endif %}
+  </div>
+  {% endif %}
+
+  {% if check %}
+  <section class="panel">
+    <h2 class="tight">最近一次复检结果</h2>
+    <div class="status-row">
+      {% if check.ok %}
+        <span class="badge ok">校验通过</span>
+      {% else %}
+        <span class="badge err">校验未通过</span>
+      {% endif %}
+      <span class="meta">检查号 <code>{{ check.check_id }}</code></span>
+      <span class="meta">开始于 {{ check.started_at }}</span>
+      <span class="meta">耗时 {{ '%.1f'|format(check.elapsed_ms) }} ms
+        / 上界 {{ check.time_budget_ms }} ms</span>
+      <span class="meta">共 {{ check.total_records }} 条记录</span>
+    </div>
+    {% if stale %}
+      <div class="banner warn-note">所请求的检查号已不存在（可能进程已重启），以下为最新一次结果。</div>
+    {% endif %}
+
+    {% if check.problems %}
+    <div class="banner error" role="alert">
+      <strong>跨分片问题</strong>
+      <ul class="notes">
+        {% for problem in check.problems %}<li>{{ problem }}</li>{% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+
+    <table class="result-table checks">
+      <thead>
+        <tr>
+          <th>分片</th><th>状态</th><th>记录数</th><th>最大耗时 (ms)</th>
+          <th>声明上界 (ms)</th><th>文件大小</th><th>修改时间</th><th>SHA-256</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for shard in check.shards %}
+        <tr>
+          <td><code>{{ shard.shard_id }}</code><span class="label">{{ shard.label }}</span></td>
+          <td>
+            {% if shard.ok %}<span class="badge ok">正常</span>
+            {% else %}<span class="badge err">异常</span>{% endif %}
+          </td>
+          <td class="bound">{{ shard.records }}</td>
+          <td class="bound">{{ shard.max_duration_ms if shard.max_duration_ms is not none else '—' }}</td>
+          <td class="bound">{{ shard.latency_bound_ms }}</td>
+          <td class="bound">{{ shard.size_bytes if shard.size_bytes is not none else '—' }}</td>
+          <td class="bound">{{ shard.mtime or '—' }}</td>
+          <td class="digest">{{ shard.sha256[:16] ~ '…' if shard.sha256 else '—' }}</td>
+        </tr>
+        {% if not shard.ok %}
+        <tr class="detail-row">
+          <td colspan="8">
+            <ul class="notes">
+              {% for message in shard.messages %}<li>{{ message }}</li>{% endfor %}
+              {% if shard.truncated_messages %}
+                <li>另有 {{ shard.truncated_messages }} 条问题未逐条列出。</li>
+              {% endif %}
+            </ul>
+          </td>
+        </tr>
+        {% endif %}
+      {% endfor %}
+      </tbody>
+    </table>
+
+    <details class="shard-table">
+      <summary>每次复检检查什么</summary>
+      <ul class="notes">
+        <li>按当次挂载的文件重新读取，不使用缓存。</li>
+        <li>记录格式：每行必须是含 <code>request_id</code> / <code>path</code> /
+            <code>duration_ms</code> 的 JSON 对象，耗时非负。</li>
+        <li>单分片内请求号唯一；真实耗时不得超过该分片声明上界。</li>
+        <li>跨分片请求号不得重复。</li>
+        <li>整体耗时须在配置的 <code>max_recheck_ms</code> 之内。</li>
+        <li>以上全部通过后才恢复查询；失败后可修好文件再次复检。</li>
+      </ul>
+    </details>
+  </section>
+  {% endif %}
+
+  {% if status.ready %}
+  <section class="panel result">
+    <div class="status-row">
+      <span class="badge ok">已就绪</span>
+      <span class="meta">档案校验已通过，查询与 /healthz 已恢复。</span>
+      {% if check %}<span class="meta">检查号 <code>{{ check.check_id }}</code></span>{% endif %}
+    </div>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

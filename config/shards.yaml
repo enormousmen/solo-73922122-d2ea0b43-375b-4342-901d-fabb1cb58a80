@@ -11,6 +11,9 @@ limits:
   max_top_n: 500
   max_query_timeout_ms: 30000
   max_injected_delay_ms: 30000
+  # A recheck of every mounted shard must finish within this budget; a slower
+  # recheck is reported as failed so the operator can investigate.
+  max_recheck_ms: 10000
 
 shards:
   - id: api-edge

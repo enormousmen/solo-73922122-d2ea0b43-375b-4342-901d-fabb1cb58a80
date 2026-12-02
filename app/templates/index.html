@@ -13,6 +13,17 @@
 </header>
 
 <main>
+  <div class="status-row page-status">
+    <span class="badge ok">档案已校验 · 查询可用</span>
+    {% if recheck and recheck.check_id %}
+      <span class="meta">检查号 <code>{{ recheck.check_id }}</code></span>
+    {% endif %}
+    <form method="post" action="/recheck" class="inline">
+      <button type="submit" class="secondary small">复检档案</button>
+    </form>
+    <span class="hint">复检会重新读取当前挂载文件；已就绪时再次提交直接显示当前结果。</span>
+  </div>
+
   <form method="post" action="/query" class="panel">
     <div class="fields">
       <label>榜单条数 N

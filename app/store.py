@@ -62,6 +62,32 @@ def load_shard_records(cfg: ShardConfig) -> tuple[LogRecord, ...]:
     return parse_shard_lines(cfg.path, cfg.id)
 
 
+def parse_record_line(line: str, *, shard_id: str, lineno: int) -> LogRecord:
+    """Parse and validate a single JSONL record line.
+
+    Shared by the strict loader and the archive validator so a recheck applies
+    exactly the same record-format rules as normal startup.
+    """
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise ShardDataError(f"shard {shard_id!r} line {lineno}: invalid JSON: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise ShardDataError(f"shard {shard_id!r} line {lineno}: expected a JSON object")
+    request_id = obj.get("request_id")
+    path_value = obj.get("path")
+    duration = obj.get("duration_ms")
+    if not isinstance(request_id, str) or not request_id:
+        raise ShardDataError(f"shard {shard_id!r} line {lineno}: request_id must be a string")
+    if not isinstance(path_value, str) or not path_value:
+        raise ShardDataError(f"shard {shard_id!r} line {lineno}: path must be a string")
+    if not isinstance(duration, (int, float)) or isinstance(duration, bool):
+        raise ShardDataError(f"shard {shard_id!r} line {lineno}: duration_ms must be a number")
+    if duration < 0:
+        raise ShardDataError(f"shard {shard_id!r} line {lineno}: duration_ms must be >= 0")
+    return LogRecord(request_id=request_id, path=path_value, duration_ms=float(duration))
+
+
 def parse_shard_lines(path: pathlib.Path, shard_id: str) -> tuple[LogRecord, ...]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -73,30 +99,35 @@ def parse_shard_lines(path: pathlib.Path, shard_id: str) -> tuple[LogRecord, ...
     for lineno, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ShardDataError(f"shard {shard_id!r} line {lineno}: invalid JSON: {exc}") from exc
-        if not isinstance(obj, dict):
-            raise ShardDataError(f"shard {shard_id!r} line {lineno}: expected a JSON object")
-        request_id = obj.get("request_id")
-        path_value = obj.get("path")
-        duration = obj.get("duration_ms")
-        if not isinstance(request_id, str) or not request_id:
-            raise ShardDataError(f"shard {shard_id!r} line {lineno}: request_id must be a string")
-        if not isinstance(path_value, str) or not path_value:
-            raise ShardDataError(f"shard {shard_id!r} line {lineno}: path must be a string")
-        if not isinstance(duration, (int, float)) or isinstance(duration, bool):
-            raise ShardDataError(f"shard {shard_id!r} line {lineno}: duration_ms must be a number")
-        if duration < 0:
-            raise ShardDataError(f"shard {shard_id!r} line {lineno}: duration_ms must be >= 0")
-        if request_id in seen_ids:
+        record = parse_record_line(line, shard_id=shard_id, lineno=lineno)
+        if record.request_id in seen_ids:
             raise ShardDataError(
-                f"shard {shard_id!r} line {lineno}: duplicate request_id {request_id!r}"
+                f"shard {shard_id!r} line {lineno}: duplicate request_id {record.request_id!r}"
             )
-        seen_ids.add(request_id)
-        records.append(LogRecord(request_id=request_id, path=path_value, duration_ms=float(duration)))
+        seen_ids.add(record.request_id)
+        records.append(record)
     return tuple(records)
+
+
+def find_cross_shard_duplicates(
+    records_by_shard: dict[str, tuple[LogRecord, ...]],
+) -> list[str]:
+    """Return one message per request id seen in more than one shard."""
+    seen: dict[str, str] = {}
+    duplicates: list[str] = []
+    for shard_id, records in records_by_shard.items():
+        for record in records:
+            first_shard = seen.get(record.request_id)
+            if first_shard is None:
+                seen[record.request_id] = shard_id
+            elif first_shard != shard_id:
+                duplicates.append(
+                    f"request id {record.request_id!r} appears in both "
+                    f"{first_shard!r} and {shard_id!r}"
+                )
+            # A request id duplicated *within* one shard is caught by the
+            # per-shard parser, so we only need cross-shard pairs here.
+    return duplicates
 
 
 class ShardStore:
@@ -111,7 +142,6 @@ class ShardStore:
         # The declared latency bound is used to *prove* that a late shard
         # cannot change the ranking.  If the data violates the promise, every
         # pruning decision is unsound, so refuse to serve at all.
-        seen: dict[str, str] = {}
         for cfg in shards:
             for record in records_by_shard[cfg.id]:
                 if record.duration_ms > cfg.latency_bound_ms:
@@ -120,12 +150,9 @@ class ShardStore:
                         f"{record.duration_ms:g} ms, above the declared bound of "
                         f"{cfg.latency_bound_ms} ms"
                     )
-                if record.request_id in seen:
-                    raise ShardDataError(
-                        f"request id {record.request_id!r} appears in both "
-                        f"{seen[record.request_id]!r} and {cfg.id!r}"
-                    )
-                seen[record.request_id] = cfg.id
+        duplicates = find_cross_shard_duplicates(records_by_shard)
+        if duplicates:
+            raise ShardDataError(duplicates[0])
         return cls(records_by_shard)
 
     def records_for(self, shard_id: str) -> tuple[LogRecord, ...]:

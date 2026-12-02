@@ -53,6 +53,7 @@ class Limits:
     max_top_n: int
     max_query_timeout_ms: int
     max_injected_delay_ms: int
+    max_recheck_ms: int = 10_000
 
 
 def _require(mapping: dict[str, Any], key: str, kind: type, where: str) -> Any:
@@ -82,9 +83,12 @@ def load_config(path: pathlib.Path | str = DEFAULT_CONFIG_PATH) -> tuple[list[Sh
         max_top_n=int(limits_raw.get("max_top_n", 1000)),
         max_query_timeout_ms=int(limits_raw.get("max_query_timeout_ms", 60_000)),
         max_injected_delay_ms=int(limits_raw.get("max_injected_delay_ms", 60_000)),
+        max_recheck_ms=int(limits_raw.get("max_recheck_ms", 10_000)),
     )
     if limits.max_top_n < 1 or limits.max_query_timeout_ms < 1:
         raise ConfigError("limits must be positive")
+    if limits.max_recheck_ms < 1:
+        raise ConfigError("limits.max_recheck_ms must be positive")
 
     shards_raw = raw.get("shards")
     if not isinstance(shards_raw, list) or not shards_raw:
