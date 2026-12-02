@@ -1,0 +1,55 @@
+# Shard layout for the timeout-triage query page.
+#
+# latency_bound_ms is a promise from the shard: no record stored in it is
+# slower than this value.  The query engine uses it to prove that a shard that
+# has not answered yet cannot affect the top-N ranking.
+#
+# NOTE: the bounds below are declared per shard and are used *only* for
+# pruning.  The generator script keeps every record under its shard's bound.
+
+limits:
+  max_top_n: 500
+  max_query_timeout_ms: 30000
+  max_injected_delay_ms: 30000
+
+shards:
+  - id: api-edge
+    label: API 边缘网关
+    file: ../data/shards/api-edge.jsonl
+    latency_bound_ms: 900
+  - id: search
+    label: 搜索服务
+    file: ../data/shards/search.jsonl
+    latency_bound_ms: 700
+  - id: checkout
+    label: 结算服务
+    file: ../data/shards/checkout.jsonl
+    latency_bound_ms: 550
+  - id: billing
+    label: 计费服务
+    file: ../data/shards/billing.jsonl
+    latency_bound_ms: 420
+  - id: notify
+    label: 通知服务
+    file: ../data/shards/notify.jsonl
+    latency_bound_ms: 300
+  - id: audit
+    label: 审计归档
+    file: ../data/shards/audit.jsonl
+    latency_bound_ms: 180
+
+# Initial simulated behaviour of each shard when the page starts.  These can
+# be changed from the web UI per query; the values here are only defaults.
+fault_injection:
+  api-edge:
+    delay_ms: 0
+  search:
+    delay_ms: 0
+  checkout:
+    delay_ms: 0
+  billing:
+    delay_ms: 0
+  notify:
+    delay_ms: 0
+  audit:
+    delay_ms: 0

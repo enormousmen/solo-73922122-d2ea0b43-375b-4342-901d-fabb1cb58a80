@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>慢请求排查 · 慢查询 Top-N</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="page-head">
+  <h1>慢请求排查</h1>
+  <p class="sub">按耗时降序排列，耗时相同按请求号升序。分片未齐时可依据耗时上界提前确认完整榜单。</p>
+</header>
+
+<main>
+  <form method="post" action="/query" class="panel">
+    <div class="fields">
+      <label>榜单条数 N
+        <input type="number" name="top_n" min="1" max="{{ limits.max_top_n }}"
+               value="{{ form.top_n }}" required>
+      </label>
+      <label>本次查询时限 (ms)
+        <input type="number" name="timeout_ms" min="1" max="{{ limits.max_query_timeout_ms }}"
+               value="{{ form.timeout_ms }}" required>
+      </label>
+    </div>
+
+    <table class="shards">
+      <thead>
+        <tr>
+          <th>分片</th>
+          <th>耗时上界 (ms)</th>
+          <th>响应延迟 (ms)</th>
+          <th>故障</th>
+          <th>不响应</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for shard in shards %}
+        <tr>
+          <td><code>{{ shard.id }}</code><span class="label">{{ shard.label }}</span></td>
+          <td class="bound">{{ shard.latency_bound_ms }}</td>
+          <td><input type="number" name="delay_{{ shard.id }}" min="0"
+                     max="{{ limits.max_injected_delay_ms }}"
+                     value="{{ form.delays[shard.id] }}"></td>
+          <td class="center"><input type="checkbox" name="fail_{{ shard.id }}"
+                     {% if form.fails[shard.id] %}checked{% endif %}></td>
+          <td class="center"><input type="checkbox" name="hang_{{ shard.id }}"
+                     {% if form.hangs[shard.id] %}checked{% endif %}></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    <div class="actions">
+      <button type="submit">查询最慢请求</button>
+      <span class="hint">延迟 / 故障为模拟值，仅用于演练。</span>
+    </div>
+  </form>
+
+  {% if error %}
+  <div class="banner error" role="alert">参数有误：{{ error }}</div>
+  {% endif %}
+
+  {% if outcome %}
+  <section class="panel result">
+    <div class="status-row">
+      {% if outcome.complete %}
+        <span class="badge ok">榜单完整</span>
+      {% else %}
+        <span class="badge warn">榜单不完整</span>
+      {% endif %}
+      <span class="meta">耗时 {{ '%.0f'|format(outcome.elapsed_ms) }} ms</span>
+      <span class="meta">收到 {{ outcome.received_count }} 条请求</span>
+      {% if outcome.cutoff_ms is not none %}
+        <span class="meta">榜尾耗时 {{ outcome.cutoff_ms }} ms</span>
+      {% endif %}
+      <span class="meta">停止原因：
+        {% if outcome.stop_reason == 'early' %}上界剪枝提前返回
+        {% elif outcome.stop_reason == 'all_shards' %}全部分片已返回
+        {% elif outcome.stop_reason == 'settled' %}分片已全部响应或故障
+        {% else %}查询时限到期{% endif %}
+      </span>
+    </div>
+
+    {% if outcome.notes %}
+    <ul class="notes">
+      {% for note in outcome.notes %}<li>{{ note }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+
+    <table class="result-table">
+      <thead>
+        <tr><th>#</th><th>请求号</th><th>接口</th><th>耗时 (ms)</th></tr>
+      </thead>
+      <tbody>
+      {% for row in outcome.rows %}
+        <tr>
+          <td class="rank">{{ loop.index }}</td>
+          <td><code>{{ row.request_id }}</code></td>
+          <td>{{ row.path }}</td>
+          <td class="duration">{{ row.duration_ms }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="4" class="empty">没有收到任何请求记录。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    {% if not outcome.complete and outcome.undecided %}
+    <h2>仍可能改变榜单的分片</h2>
+    <table class="result-table">
+      <thead>
+        <tr><th>分片</th><th>耗时上界 (ms)</th><th>状态</th><th>原因</th></tr>
+      </thead>
+      <tbody>
+      {% for shard in outcome.undecided %}
+        <tr>
+          <td><code>{{ shard.shard_id }}</code><span class="label">{{ shard.label }}</span></td>
+          <td class="bound">{{ shard.latency_bound_ms }}</td>
+          <td>
+            {% if shard.state == 'timeout' %}超时未返回
+            {% elif shard.state == 'failed' %}故障
+            {% else %}{{ shard.state }}{% endif %}
+          </td>
+          <td class="reason">{{ shard.reason }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    <details class="shard-table">
+      <summary>各分片明细</summary>
+      <table class="result-table">
+        <thead>
+          <tr><th>分片</th><th>耗时上界 (ms)</th><th>状态</th><th>收到记录数</th><th>错误</th></tr>
+        </thead>
+        <tbody>
+        {% for shard in outcome.shards %}
+          <tr>
+            <td><code>{{ shard.shard_id }}</code></td>
+            <td class="bound">{{ shard.latency_bound_ms }}</td>
+            <td>
+              {% if shard.state == 'received' %}已返回
+              {% elif shard.state == 'failed' %}故障
+              {% elif shard.state == 'timeout' %}超时
+              {% elif shard.state == 'pruned' %}已剪枝（答案已确认）
+              {% else %}{{ shard.state }}{% endif %}
+            </td>
+            <td>{{ shard.records_received }}</td>
+            <td class="reason">{{ shard.error }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </details>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

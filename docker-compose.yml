@@ -1,0 +1,24 @@
+services:
+  slowlog:
+    build: .
+    image: slowlog-triage:local
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    # Single process on purpose: a query fans out per shard with asyncio
+    # tasks, and one process keeps the in-memory shard snapshot consistent.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
